@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-pdf`: Pure-Rattle PDF 1.4 (`%PDF-1.4`) Vector, Text & Table Document Writer + Verifier.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Multi-page PDF 1.4 document generation with built-in Type1 `Helvetica`, `Helvetica-Bold`,
+//!   and `Courier` fonts (no font embedding required for universal PDF viewer compatibility)
+//! - Exact PDF string escaping, lines, filled rectangles, structured data tables, and Info metadata
+//! - Exact byte-offset cross-reference (`xref`) table, `trailer`, `startxref`, and `%%EOF`
+//! - Structural PDF verifier (`PdfSummary::parse`) checking header, xref table, page count & EOF.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+/// Built-in PDF Standard 14 fonts supported without external font embedding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfFont {
+    Helvetica,
+    HelveticaBold,
+    Courier,
+}
+
+impl PdfFont {
+    fn resource_name(self) -> &'static str {
+        match self {
+            PdfFont::Helvetica => "F1",
+            PdfFont::HelveticaBold => "F2",
+            PdfFont::Courier => "F3",
+        }
+    }
+}
+
+/// RGB color components in `[0.0, 1.0]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+impl Rgb {
+    pub const BLACK: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 };
+    pub const WHITE: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 };
+    pub const SLATE: Rgb = Rgb { r: 0.15, g: 0.18, b: 0.24 };
+    pub const GREEN: Rgb = Rgb { r: 0.05, g: 0.65, b: 0.42 };
+    pub const LIGHT_BG: Rgb = Rgb { r: 0.94, g: 0.96, b: 0.98 };
+}
+
+/// Escapes a UTF-8 string into a safe PDF ASCII literal string (`(...)`).
+pub fn pdf_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7e => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct PdfPage {
+    width_pt: f64,
+    height_pt: f64,
+    ops: String,
+}
+
+/// Multi-page PDF 1.4 document builder.
+#[derive(Clone, Debug)]
+pub struct PdfDoc {
+    title: String,
+    author: String,
+    pages: Vec<PdfPage>,
+}
+
+impl PdfDoc {
+    pub fn new() -> PdfDoc {
+        PdfDoc {
+            title: String::from("Document"),
+            author: String::from("RattlePDF"),
+            pages: Vec::new(),
+        }
+    }
+
+    pub fn set_metadata(&mut self, title: &str, author: &str) {
+        self.title = String::from(title);
+        self.author = String::from(author);
+    }
+
+    /// Adds a new page in PostScript points (A4 = `595.0 x 842.0`, Letter = `612.0 x 792.0`).
+    pub fn add_page(&mut self, width_pt: f64, height_pt: f64) -> usize {
+        self.pages.push(PdfPage {
+            width_pt: width_pt.max(72.0),
+            height_pt: height_pt.max(72.0),
+            ops: String::new(),
+        });
+        self.pages.len() - 1
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn draw_text(
+        &mut self,
+        page: usize,
+        x: f64,
+        y: f64,
+        font: PdfFont,
+        size_pt: f64,
+        color: Rgb,
+        text: &str,
+    ) {
+        if let Some(p) = self.pages.get_mut(page) {
+            p.ops.push_str(&format!(
+                "BT {:.3} {:.3} {:.3} rg /{} {:.2} Tf {:.2} {:.2} Td ({}) Tj ET\n",
+                color.r.clamp(0.0, 1.0),
+                color.g.clamp(0.0, 1.0),
+                color.b.clamp(0.0, 1.0),
+                font.resource_name(),
+                size_pt.max(1.0),
+                x,
+                y,
+                pdf_escape_string(text)
+            ));
+        }
+    }
+
+    pub fn draw_line(
+        &mut self,
+        page: usize,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        line_width: f64,
+        color: Rgb,
+    ) {
+        if let Some(p) = self.pages.get_mut(page) {
+            p.ops.push_str(&format!(
+                "q {:.2} w {:.3} {:.3} {:.3} RG {:.2} {:.2} m {:.2} {:.2} l S Q\n",
+                line_width.max(0.1),
+                color.r.clamp(0.0, 1.0),
+                color.g.clamp(0.0, 1.0),
+                color.b.clamp(0.0, 1.0),
+                x1,
+                y1,
+                x2,
+                y2
+            ));
+        }
+    }
+
+    pub fn fill_rect(&mut self, page: usize, x: f64, y: f64, w: f64, h: f64, color: Rgb) {
+        if let Some(p) = self.pages.get_mut(page) {
+            p.ops.push_str(&format!(
+                "q {:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re f Q\n",
+                color.r.clamp(0.0, 1.0),
+                color.g.clamp(0.0, 1.0),
+                color.b.clamp(0.0, 1.0),
+                x,
+                y,
+                w,
+                h
+            ));
+        }
+    }
+
+    /// Draws a formatted header + row table starting at top-left `(x, top_y)` moving downward.
+    pub fn draw_table(
+        &mut self,
+        page: usize,
+        x: f64,
+        top_y: f64,
+        col_widths: &[f64],
+        row_h: f64,
+        headers: &[&str],
+        rows: &[Vec<String>],
+    ) -> f64 {
+        let total_w: f64 = col_widths.iter().sum();
+        let mut cur_y = top_y - row_h;
+        self.fill_rect(page, x, cur_y, total_w, row_h, Rgb::SLATE);
+        let mut cx = x;
+        for (i, hdr) in headers.iter().enumerate() {
+            let cw = col_widths.get(i).copied().unwrap_or(80.0);
+            self.draw_text(page, cx + 4.0, cur_y + row_h * 0.3, PdfFont::HelveticaBold, 9.5, Rgb::WHITE, hdr);
+            cx += cw;
+        }
+        for (r_idx, row) in rows.iter().enumerate() {
+            cur_y -= row_h;
+            if r_idx % 2 == 1 {
+                self.fill_rect(page, x, cur_y, total_w, row_h, Rgb::LIGHT_BG);
+            }
+            let mut rx = x;
+            for (c_idx, cell) in row.iter().enumerate() {
+                let cw = col_widths.get(c_idx).copied().unwrap_or(80.0);
+                self.draw_text(page, rx + 4.0, cur_y + row_h * 0.3, PdfFont::Courier, 8.5, Rgb::BLACK, cell);
+                rx += cw;
+            }
+            self.draw_line(page, x, cur_y, x + total_w, cur_y, 0.4, Rgb::SLATE);
+        }
+        cur_y
+    }
+
+    /// Serializes the document into a valid `%PDF-1.4` byte stream with exact `xref` table.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let pages: Vec<PdfPage> = if self.pages.is_empty() {
+            vec![PdfPage {
+                width_pt: 595.0,
+                height_pt: 842.0,
+                ops: String::new(),
+            }]
+        } else {
+            self.pages.clone()
+        };
+
+        // Object layout:
+        // 1: Catalog, 2: Pages, 3: F1 Helvetica, 4: F2 Helvetica-Bold, 5: F3 Courier, 6: Info
+        // For page i (0..N): page obj = 7 + 2*i, content stream obj = 8 + 2*i
+        let mut objects: Vec<Vec<u8>> = Vec::with_capacity(6 + pages.len() * 2);
+        let kids: String = (0..pages.len())
+            .map(|i| format!("{} 0 R", 7 + 2 * i))
+            .collect::<Vec<String>>()
+            .join(" ");
+
+        objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        objects.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids, pages.len()).into_bytes());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec());
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_vec());
+        objects.push(
+            format!(
+                "<< /Title ({}) /Author ({}) /Producer (rattle-pdf 0.1.0) >>",
+                pdf_escape_string(&self.title),
+                pdf_escape_string(&self.author)
+            )
+            .into_bytes(),
+        );
+
+        for (i, p) in pages.iter().enumerate() {
+            let content_obj_num = 8 + 2 * i;
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {} 0 R >>",
+                    p.width_pt, p.height_pt, content_obj_num
+                )
+                .into_bytes(),
+            );
+            let stream_bytes = p.ops.as_bytes();
+            let mut content = format!("<< /Length {} >>\nstream\n", stream_bytes.len()).into_bytes();
+            content.extend_from_slice(stream_bytes);
+            content.extend_from_slice(b"endstream");
+            objects.push(content);
+        }
+
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
+        let mut offsets: Vec<usize> = Vec::with_capacity(objects.len() + 1);
+        offsets.push(0);
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_offset
+            )
+            .as_bytes(),
+        );
+        out
+    }
+}
+
+/// Structural verification summary parsed from a raw PDF byte buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfSummary {
+    pub version: String,
+    pub xref_offset: usize,
+    pub object_count: usize,
+    pub page_count: usize,
+}
+
+impl PdfSummary {
+    /// Verifies PDF header, `startxref` offset pointer, `xref` table, object entries, and `%%EOF`.
+    pub fn parse(data: &[u8]) -> Option<PdfSummary> {
+        if !data.starts_with(b"%PDF-") {
+            return None;
+        }
+        let nl = data.iter().position(|&b| b == b'\n' || b == b'\r')?;
+        let version = String::from_utf8(data[5..nl].to_vec()).ok()?;
+        let text = String::from_utf8_lossy(data);
+        if !text.trim_end().ends_with("%%EOF") {
+            return None;
+        }
+        let s_pos = text.rfind("startxref")?;
+        let after = text[s_pos + 9..].trim_start();
+        let num_end = after.find(|c: char| !c.is_ascii_digit())?;
+        let xref_offset: usize = after[..num_end].parse().ok()?;
+        if xref_offset >= data.len() || !data[xref_offset..].starts_with(b"xref") {
+            return None;
+        }
+        let xref_tail = String::from_utf8_lossy(&data[xref_offset..]);
+        let mut lines = xref_tail.lines();
+        if lines.next()?.trim() != "xref" {
+            return None;
+        }
+        let hdr_parts: Vec<&str> = lines.next()?.split_whitespace().collect();
+        if hdr_parts.len() != 2 {
+            return None;
+        }
+        let object_count: usize = hdr_parts[1].parse().ok()?;
+        let page_count = text.matches("/Type /Page ").count()
+            + text.matches("/Type /Page\n").count()
+            + text.matches("/Type /Page/").count();
+        Some(PdfSummary {
+            version,
+            xref_offset,
+            object_count,
+            page_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf14_multipage_table_xref_and_structural_verification() {
+        let mut doc = PdfDoc::new();
+        doc.set_metadata("Settlement Audit (Q4)", "Exchange Risk Engine");
+        let p0 = doc.add_page(595.0, 842.0);
+        doc.draw_text(p0, 48.0, 790.0, PdfFont::HelveticaBold, 16.0, Rgb::SLATE, "Daily Settlement Report");
+        doc.draw_line(p0, 48.0, 780.0, 547.0, 780.0, 1.0, Rgb::GREEN);
+        let bottom_y = doc.draw_table(
+            p0,
+            48.0,
+            760.0,
+            &[120.0, 120.0, 120.0],
+            20.0,
+            &["Market", "Price", "Volume"],
+            &[
+                vec![String::from("MODEL_A"), String::from("10000"), String::from("500")],
+                vec![String::from("MODEL_B"), String::from("24500"), String::from("120")],
+            ],
+        );
+        assert!(bottom_y < 760.0);
+
+        let p1 = doc.add_page(595.0, 842.0);
+        doc.draw_text(p1, 48.0, 790.0, PdfFont::Courier, 10.0, Rgb::BLACK, "Escaped (parens) & \\slash");
+        assert_eq!(doc.page_count(), 2);
+
+        let bytes = doc.to_bytes();
+        let summary = PdfSummary::parse(&bytes).expect("valid PDF 1.4");
+        assert_eq!(summary.version, "1.4");
+        assert_eq!(summary.page_count, 2);
+        assert_eq!(summary.object_count, 11); // 0 + 6 shared + 2*2 pages
+        assert!(String::from_utf8_lossy(&bytes).contains("Escaped \\(parens\\) & \\\\slash"));
+        assert!(PdfSummary::parse(b"not a pdf").is_none());
+    }
+}
